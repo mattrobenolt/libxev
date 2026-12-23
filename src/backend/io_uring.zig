@@ -699,9 +699,9 @@ pub const Completion = struct {
     /// in Loop.add() which previously occurred because flags landed just past
     /// a 64-byte boundary after the large Operation union.
     next: ?*Completion = null,
-    flags: packed struct(u8) {
+    flags: struct {
         state: State = .dead,
-        _pad: u7 = 0,
+        errno: posix.E = .SUCCESS,
     } align(8) = .{},
 
     /// Userdata and callback for when the completion is finished.
@@ -740,16 +740,24 @@ pub const Completion = struct {
         };
     }
 
+    /// The kernel errno for this CQE, even when the result is error.Unexpected.
+    /// A nonnegative result, including EOF, has no errno. Read it in the
+    /// callback before reuse: each shot replaces the previous value.
+    pub fn resultErrno(self: *const Completion) ?posix.E {
+        return if (self.flags.errno == .SUCCESS) null else self.flags.errno;
+    }
+
     /// Invokes the callback for this completion after properly constructing
     /// the Result based on the res code.
     fn invoke(self: *Completion, loop: *Loop, res: i32, cqe_flags: u32) CallbackAction {
+        self.flags.errno = if (res < 0) @fromBackingInt(@intCast(-res)) else .SUCCESS;
         const result: Result = switch (self.op) {
             .noop => unreachable,
 
             .accept => .{
                 .accept = if (res >= 0)
                     @intCast(res)
-                else switch (@as(posix.E, @fromBackingInt(@intCast(-res)))) {
+                else switch (self.flags.errno) {
                     .CANCELED => error.Canceled,
                     .AGAIN => error.Again,
                     else => |errno| posix.unexpectedErrno(errno),
@@ -757,13 +765,13 @@ pub const Completion = struct {
             },
 
             .close => .{
-                .close = if (res >= 0) {} else switch (@as(posix.E, @fromBackingInt(@intCast(-res)))) {
+                .close = if (res >= 0) {} else switch (self.flags.errno) {
                     else => |errno| posix.unexpectedErrno(errno),
                 },
             },
 
             .connect => .{
-                .connect = if (res >= 0) {} else switch (@as(posix.E, @fromBackingInt(@intCast(-res)))) {
+                .connect = if (res >= 0) {} else switch (self.flags.errno) {
                     .CANCELED => error.Canceled,
                     .CONNREFUSED => error.ConnectionRefused,
                     .TIMEDOUT => error.TimedOut,
@@ -773,7 +781,7 @@ pub const Completion = struct {
             },
 
             .poll => .{
-                .poll = if (res >= 0) {} else switch (@as(posix.E, @fromBackingInt(@intCast(-res)))) {
+                .poll = if (res >= 0) {} else switch (self.flags.errno) {
                     else => |errno| posix.unexpectedErrno(errno),
                 },
             },
@@ -796,12 +804,13 @@ pub const Completion = struct {
                     @intCast(res)
                 else if (res == 0)
                     error.EOF
-                else switch (@as(posix.E, @fromBackingInt(@intCast(-res)))) {
+                else switch (self.flags.errno) {
                     .CANCELED => error.Canceled,
                     .CONNRESET => error.ConnectionResetByPeer,
+                    .TIMEDOUT => error.ConnectionTimedOut,
                     .IO => error.InputOutput,
                     .KEYEXPIRED => error.KeyExpired,
-                    else => |errno| posix.unexpectedErrno(errno),
+                    else => error.Unexpected,
                 };
                 break :recvmsg_cmsg .{ .recvmsg_cmsg = .{
                     .bytes = bytes,
@@ -810,64 +819,37 @@ pub const Completion = struct {
                 } };
             },
 
-            .recvmsg => .{
-                .recvmsg = .{
-                    .result = if (res > 0)
-                        @intCast(res)
-                    else if (res == 0)
-                        error.EOF
-                    else switch (@as(posix.E, @fromBackingInt(@intCast(-res)))) {
-                        .CANCELED => error.Canceled,
-                        .CONNRESET => error.ConnectionResetByPeer,
-                        .NOBUFS => error.NoBuffersAvailable,
-                        .IO => error.InputOutput,
-                        .KEYEXPIRED => error.KeyExpired,
-                        else => |errno| posix.unexpectedErrno(errno),
-                    },
-                    .cqe = .{ .user_data = 0, .res = res, .flags = cqe_flags },
-                },
-            },
-
-            .send => .{
-                .send = if (res >= 0)
+            inline .recvmsg, .recv_pool => |_, op| @unionInit(Result, @tagName(op), .{
+                .result = if (res > 0)
                     @intCast(res)
-                else switch (@as(posix.E, @fromBackingInt(@intCast(-res)))) {
+                else if (res == 0)
+                    error.EOF
+                else switch (self.flags.errno) {
                     .CANCELED => error.Canceled,
-                    .PIPE => error.BrokenPipe,
                     .CONNRESET => error.ConnectionResetByPeer,
-                    else => |errno| posix.unexpectedErrno(errno),
+                    .TIMEDOUT => error.ConnectionTimedOut,
+                    .NOBUFS => error.NoBuffersAvailable,
+                    .IO => error.InputOutput,
+                    .KEYEXPIRED => error.KeyExpired,
+                    else => error.Unexpected,
                 },
-            },
+                .cqe = .{ .user_data = 0, .res = res, .flags = cqe_flags },
+            }),
+
+            .send => .{ .send = self.writeResult(res) },
 
             .sendmsg_cmsg => sendmsg_cmsg: {
                 const op = &self.op.sendmsg_cmsg;
-                const written: WriteError!usize = if (res >= 0)
-                    @intCast(res)
-                else switch (@as(posix.E, @fromBackingInt(@intCast(-res)))) {
-                    .CANCELED => error.Canceled,
-                    .PIPE => error.BrokenPipe,
-                    .CONNRESET => error.ConnectionResetByPeer,
-                    else => |errno| posix.unexpectedErrno(errno),
-                };
                 break :sendmsg_cmsg .{ .sendmsg_cmsg = .{
-                    .written = written,
+                    .written = self.writeResult(res),
                     .msg_flags = if (res >= 0) op.msghdr.flags else 0,
                 } };
             },
 
-            .sendmsg => .{
-                .sendmsg = if (res >= 0)
-                    @intCast(res)
-                else switch (@as(posix.E, @fromBackingInt(@intCast(-res)))) {
-                    .CANCELED => error.Canceled,
-                    .PIPE => error.BrokenPipe,
-                    .CONNRESET => error.ConnectionResetByPeer,
-                    else => |errno| posix.unexpectedErrno(errno),
-                },
-            },
+            .sendmsg => .{ .sendmsg = self.writeResult(res) },
 
             .shutdown => .{
-                .shutdown = if (res >= 0) {} else switch (@as(posix.E, @fromBackingInt(@intCast(-res)))) {
+                .shutdown = if (res >= 0) {} else switch (self.flags.errno) {
                     .CANCELED => error.Canceled,
                     .NOTCONN => error.NotConnected,
                     else => |errno| posix.unexpectedErrno(errno),
@@ -875,7 +857,7 @@ pub const Completion = struct {
             },
 
             .timer => |*op| timer: {
-                const e = @as(posix.E, @fromBackingInt(@intCast(-res)));
+                const e = self.flags.errno;
 
                 // If we have reset set, that means that we were canceled so
                 // that we can update our expiration time.
@@ -895,7 +877,7 @@ pub const Completion = struct {
             },
 
             .timer_remove => .{
-                .timer_remove = if (res >= 0) {} else switch (@as(posix.E, @fromBackingInt(@intCast(-res)))) {
+                .timer_remove = if (res >= 0) {} else switch (self.flags.errno) {
                     .NOENT => error.NotFound,
                     .BUSY => error.ExpirationInProgress,
 
@@ -910,51 +892,17 @@ pub const Completion = struct {
                 },
             },
 
-            .write => .{
-                .write = if (res >= 0)
-                    @intCast(res)
-                else switch (@as(posix.E, @fromBackingInt(@intCast(-res)))) {
-                    .CANCELED => error.Canceled,
-                    // If a write is interrupted, we retry it automatically.
-                    .INTR => return .rearm,
-                    else => |errno| posix.unexpectedErrno(errno),
-                },
-            },
-
-            .pwrite => .{
-                .pwrite = if (res >= 0)
-                    @intCast(res)
-                else switch (@as(posix.E, @fromBackingInt(@intCast(-res)))) {
-                    .CANCELED => error.Canceled,
-                    // If a write is interrupted, we retry it automatically.
-                    .INTR => return .rearm,
-                    else => |errno| posix.unexpectedErrno(errno),
-                },
+            inline .write, .pwrite => |_, op| blk: {
+                // If a write is interrupted, we retry it automatically.
+                if (self.flags.errno == .INTR) return .rearm;
+                break :blk @unionInit(Result, @tagName(op), self.writeResult(res));
             },
 
             .cancel => .{
-                .cancel = if (res >= 0) {} else switch (@as(posix.E, @fromBackingInt(@intCast(-res)))) {
+                .cancel = if (res >= 0) {} else switch (self.flags.errno) {
                     .NOENT => error.NotFound,
                     .ALREADY => error.ExpirationInProgress,
                     else => |errno| posix.unexpectedErrno(errno),
-                },
-            },
-
-            .recv_pool => .{
-                .recv_pool = .{
-                    .result = if (res > 0)
-                        @intCast(res)
-                    else if (res == 0)
-                        error.EOF
-                    else switch (@as(posix.E, @fromBackingInt(@intCast(-res)))) {
-                        .CANCELED => error.Canceled,
-                        .CONNRESET => error.ConnectionResetByPeer,
-                        .NOBUFS => error.NoBuffersAvailable,
-                        .IO => error.InputOutput,
-                        .KEYEXPIRED => error.KeyExpired,
-                        else => |errno| posix.unexpectedErrno(errno),
-                    },
-                    .cqe = .{ .user_data = 0, .res = res, .flags = cqe_flags },
                 },
             },
         };
@@ -962,7 +910,9 @@ pub const Completion = struct {
         return self.callback(self.userdata, loop, self, result);
     }
 
-    fn readResult(self: *Completion, comptime op: OperationType, res: i32) ReadError!usize {
+    // Unmapped I/O failures are available through resultErrno(). Do not
+    // dump a debug stack trace for a network error that callers can handle.
+    fn readResult(self: *const Completion, comptime op: OperationType, res: i32) ReadError!usize {
         if (res > 0) {
             return @intCast(res);
         }
@@ -979,10 +929,22 @@ pub const Completion = struct {
             };
         }
 
-        return switch (@as(posix.E, @fromBackingInt(@intCast(-res)))) {
+        return switch (self.flags.errno) {
             .CANCELED => error.Canceled,
             .CONNRESET => error.ConnectionResetByPeer,
-            else => |errno| posix.unexpectedErrno(errno),
+            .TIMEDOUT => error.ConnectionTimedOut,
+            else => error.Unexpected,
+        };
+    }
+
+    fn writeResult(self: *const Completion, res: i32) WriteError!usize {
+        return switch (self.flags.errno) {
+            .SUCCESS => @intCast(res),
+            .CANCELED => error.Canceled,
+            .PIPE => error.BrokenPipe,
+            .CONNRESET => error.ConnectionResetByPeer,
+            .TIMEDOUT => error.ConnectionTimedOut,
+            else => error.Unexpected,
         };
     }
 };
@@ -1308,6 +1270,7 @@ pub const ReadError = error{
     Canceled,
     Unexpected,
     ConnectionResetByPeer,
+    ConnectionTimedOut,
 };
 
 pub const ShutdownError = error{
@@ -1320,6 +1283,7 @@ pub const WriteError = error{
     Canceled,
     BrokenPipe,
     ConnectionResetByPeer,
+    ConnectionTimedOut,
     Unexpected,
 };
 
@@ -1349,6 +1313,7 @@ pub const RecvPoolError = error{
     Canceled,
     NoBuffersAvailable,
     ConnectionResetByPeer,
+    ConnectionTimedOut,
     InputOutput,
     KeyExpired,
     Unexpected,
@@ -1367,6 +1332,7 @@ pub const RecvmsgCmsgError = error{
     EOF,
     Canceled,
     ConnectionResetByPeer,
+    ConnectionTimedOut,
     InputOutput,
     /// kTLS: a non-application-data record (alert, handshake, key update)
     /// was received. The control message in the caller's cmsg buffer
@@ -1542,11 +1508,65 @@ test "io_uring: recvmsg_cmsg receives SCM_RIGHTS" {
     try testing.expect(recv_fd.* >= 0);
 }
 
-test "Completion size" {
-    const testing = std.testing;
+comptime {
+    // Keep the result errno inside the space reserved for loop bookkeeping.
+    assert(@sizeOf(Completion) == 128);
+}
 
-    // Just so we are aware when we change the size
-    try testing.expectEqual(@as(usize, 128), @sizeOf(Completion));
+test "io_uring: socket completions distinguish a timeout from a reset" {
+    const testing = std.testing;
+    const capture = struct {
+        fn callback(ud: ?*anyopaque, _: *Loop, _: *Completion, result: Result) CallbackAction {
+            const out: *Result = @ptrCast(@alignCast(ud.?));
+            out.* = result;
+            return .disarm;
+        }
+    };
+    var loop: Loop = undefined;
+    var result: Result = undefined;
+    var c: Completion = .{ .userdata = &result, .callback = capture.callback };
+    const ops = [_]OperationType{
+        .read,  .pread,  .recv, .recv_pool, .recvmsg,      .recvmsg_cmsg,
+        .write, .pwrite, .send, .sendmsg,   .sendmsg_cmsg,
+    };
+    inline for (ops) |op| {
+        // A failed CQE needs no submission buffers or ancillary data.
+        c.op = @unionInit(Operation, @tagName(op), undefined);
+        for ([_]posix.E{ .TIMEDOUT, .CONNRESET, .HOSTUNREACH }) |errno| {
+            _ = c.invoke(&loop, -@as(i32, @backingInt(errno)), 0);
+            try testing.expectEqual(errno, c.resultErrno());
+            const expected = switch (errno) {
+                .TIMEDOUT => error.ConnectionTimedOut,
+                .CONNRESET => error.ConnectionResetByPeer,
+                .HOSTUNREACH => error.Unexpected,
+                else => unreachable,
+            };
+            switch (result) {
+                .read, .pread, .recv => |r| try testing.expectError(expected, r),
+                .recv_pool, .recvmsg => |r| try testing.expectError(expected, r.result),
+                .recvmsg_cmsg => |r| try testing.expectError(expected, r.bytes),
+                .write, .pwrite, .send, .sendmsg => |r| try testing.expectError(expected, r),
+                .sendmsg_cmsg => |r| try testing.expectError(expected, r.written),
+                else => unreachable,
+            }
+        }
+    }
+}
+
+test "io_uring: completion clears errno on success and EOF" {
+    const testing = std.testing;
+    var loop: Loop = undefined;
+    var buf: [1]u8 = undefined;
+    var c: Completion = .{ .op = .{ .recv = .{ .fd = -1, .buffer = .{ .slice = &buf } } } };
+    try testing.expectEqual(null, c.resultErrno());
+    _ = c.invoke(&loop, -@as(i32, @backingInt(posix.E.HOSTUNREACH)), 0);
+    try testing.expectEqual(posix.E.HOSTUNREACH, c.resultErrno());
+    _ = c.invoke(&loop, 1, 0);
+    try testing.expectEqual(null, c.resultErrno());
+    _ = c.invoke(&loop, -@as(i32, @backingInt(posix.E.CANCELED)), 0);
+    try testing.expectEqual(posix.E.CANCELED, c.resultErrno());
+    _ = c.invoke(&loop, 0, 0);
+    try testing.expectEqual(null, c.resultErrno());
 }
 
 test "io_uring: available" {
